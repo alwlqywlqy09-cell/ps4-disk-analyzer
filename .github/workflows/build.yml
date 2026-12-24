@@ -1,1 +1,87 @@
+name: Build PS4 Disk Analyzer PKG
 
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-pkg:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install LLVM 18 and build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang-18 lld-18 make curl git build-essential
+          mkdir -p "$HOME/bin"
+          ln -sf /usr/bin/clang-18 "$HOME/bin/clang"
+          ln -sf /usr/bin/clang++-18 "$HOME/bin/clang++"
+          ln -sf /usr/bin/lld-18 "$HOME/bin/ld.lld"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Download OpenOrbis PS4 Toolchain v0.5.4
+        run: |
+          curl -L -o toolchain.tar.gz https://github.com/OpenOrbis/OpenOrbis-PS4-Toolchain/releases/download/v0.5.4/toolchain-llvm-18.tar.gz
+          sudo mkdir -p /opt/openorbis
+          sudo tar -xzf toolchain.tar.gz -C /opt/openorbis
+          rm toolchain.tar.gz
+          echo "OO_PS4_TOOLCHAIN=/opt/openorbis/OpenOrbis/PS4Toolchain" >> "$GITHUB_ENV"
+
+      - name: Clone ps4-libjbc (Sandbox Escape)
+        run: |
+          rm -rf libjbc
+          git clone https://github.com/sleirsgoevy/ps4-libjbc.git libjbc
+
+      - name: Fix folder structure and copy modules
+        run: |
+          mkdir -p src pkg/sce_sys pkg/sce_module
+          if [ -f main.cpp ] && [ ! -f src/main.cpp ]; then mv main.cpp src/main.cpp; fi
+          if [ -f icon0.png ] && [ ! -f pkg/sce_sys/icon0.png ]; then mv icon0.png pkg/sce_sys/icon0.png; fi
+          LIBC_PRX=$(find "$OO_PS4_TOOLCHAIN" -name "libc.prx" | head -n 1)
+          FIOS_PRX=$(find "$OO_PS4_TOOLCHAIN" -name "libSceFios2.prx" | head -n 1)
+          cp "$LIBC_PRX" pkg/sce_module/libc.prx
+          cp "$FIOS_PRX" pkg/sce_module/libSceFios2.prx
+          if [ ! -f pkg/sce_sys/icon0.png ]; then
+            python3 - << 'PY'
+          import struct, zlib
+          w, h = 512, 512
+          raw = bytearray()
+          for y in range(h):
+              raw.append(0)
+              for x in range(w):
+                  r = 10 + int(20 * y / h)
+                  g = 24 + int(70 * (x / w) * (1 - y / h))
+                  b = 52 + int(110 * (1 - y / h))
+                  raw.extend((r, g, b))
+          def chunk(tag, data):
+              return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+          png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b"")
+          with open("pkg/sce_sys/icon0.png", "wb") as f:
+              f.write(png)
+          PY
+          fi
+
+      - name: Build OpenSSL 1.1 for PkgTool.Core
+        run: |
+          curl -L -o openssl.tar.gz https://www.openssl.org/source/openssl-1.1.1w.tar.gz
+          tar -xzf openssl.tar.gz
+          cd openssl-1.1.1w
+          ./Configure --prefix="$HOME/openssl1.1" --openssldir="$HOME/openssl1.1/ssl" shared no-tests linux-x86_64
+          make -j"$(nproc)"
+          mkdir -p "$HOME/openssl1.1/lib"
+          cp libssl.so.1.1 libcrypto.so.1.1 "$HOME/openssl1.1/lib/"
+          echo "LD_LIBRARY_PATH=$HOME/openssl1.1/lib:$LD_LIBRARY_PATH" >> "$GITHUB_ENV"
+          echo "DOTNET_SYSTEM_GLOBALIZATION_INVARIANT=1" >> "$GITHUB_ENV"
+
+      - name: Build PKG
+        run: make
+
+      - name: Upload PKG Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ps4-disk-analyzer-pkg
+          path: "*.pkg"
+          if-no-files-found: error
