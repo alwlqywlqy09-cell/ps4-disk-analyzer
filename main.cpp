@@ -713,40 +713,62 @@ static void renderUi() {
     SDL_RenderPresent(g_ren);
 }
 
-int main() {
-    // 1. Escape PS4 Sandbox using libjbc
-    struct jbc_cred cred;
-    if (jbc_get_cred(&cred) == 0) {
-        cred.uid = 0; cred.ruid = 0; cred.svuid = 0; cred.rgid = 0; cred.svgid = 0;
-        cred.prison = jbc_get_prison0();
-        cred.rdir = jbc_get_rootvnode();
-        cred.cdir = jbc_get_rootvnode();
-        cred.jdir = 0;
-        cred.sceProcType = 0x3800000000000010ULL;
-        cred.sonyCred = 0x40001c0000000000ULL;
-        cred.sceProcCap = 0xffffffffffffffffULL;
-        if (jbc_set_cred(&cred) == 0) g_unjailOk = true;
-    }
+static bool doUnjailSafe() {
+    struct jbc_cred cr;
+    memset(&cr, 0, sizeof(cr));
+    if (jbc_get_cred(&cr) != 0) return false;
+    jbc_jailbreak_cred(&cr);
+    cr.jdir = 0;
+    cr.sceProcType = 0x3800000000000010ULL;
+    cr.sonyCred = 0x40001c0000000000ULL;
+    cr.sceProcCap = 0x900000000000ff00ULL;
+    return (jbc_set_cred(&cr) == 0);
+}
 
-    refreshHddStats();
+static void* netInitAndWebThreadFn(void*) {
     initNetworkAndGetIp();
+    webThreadFn(nullptr);
+    return nullptr;
+}
 
-    // 2. Start SDL2 Video
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_JOYSTICK) != 0) return 1;
-    SDL_Window* win = SDL_CreateWindow("PS4 Disk Analyzer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, 0);
-    g_ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
+int main(int argc, char* argv[]) {
+    (void)argc; (void)argv;
 
-    // 3. Init DualShock 4 Pad
+    // 1. Escape PS4 Sandbox using proven NEXORA libjbc sequence
+    g_unjailOk = doUnjailSafe();
+
+    // 2. Init UserService & DualShock 4 Pad (exact proven NEXORA order)
     sceUserServiceInitialize(nullptr);
     int32_t userId = 0;
     sceUserServiceGetInitialUser(&userId);
     scePadInit();
-    int32_t pad = scePadOpen(userId, ORBIS_PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    int32_t pad = scePadOpen(userId, 0, 0, nullptr);
 
-    // 4. Launch Background Threads (Scanner + Web Report Server)
+    // 3. Start SDL2 Video with SOFTWARE renderer (fixes OpenOrbis PS4 black screen!)
+    if (SDL_Init(SDL_INIT_VIDEO) != 0) {
+        sceSystemServiceLoadExec("exit", nullptr);
+        return 1;
+    }
+    SDL_Window* win = SDL_CreateWindow("PS4 Disk Analyzer", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, SCREEN_W, SCREEN_H, SDL_WINDOW_SHOWN);
+    if (!win) {
+        sceSystemServiceLoadExec("exit", nullptr);
+        return 1;
+    }
+    g_ren = SDL_CreateRenderer(win, -1, SDL_RENDERER_SOFTWARE);
+    if (!g_ren) g_ren = SDL_CreateRenderer(win, -1, 0);
+    if (!g_ren) {
+        sceSystemServiceLoadExec("exit", nullptr);
+        return 1;
+    }
+
+    // Draw first frame immediately so TV never shows a black screen
+    refreshHddStats();
+    renderUi();
+
+    // 4. Launch Background Threads (Scanner + Net/Web Report Server) AFTER UI is visible
     startBackgroundScan();
     pthread_t webTid;
-    if (pthread_create(&webTid, nullptr, webThreadFn, nullptr) == 0) {
+    if (pthread_create(&webTid, nullptr, netInitAndWebThreadFn, nullptr) == 0) {
         pthread_detach(webTid);
     }
 
