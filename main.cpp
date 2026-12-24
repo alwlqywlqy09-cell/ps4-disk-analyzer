@@ -21,6 +21,9 @@
 #ifndef DT_REG
 #define DT_REG 8
 #endif
+#ifndef DT_LNK
+#define DT_LNK 10
+#endif
 
 #include <orbis/libkernel.h>
 #include <orbis/UserService.h>
@@ -118,6 +121,8 @@ static int g_rootFilter = 0; // 0=ALL, 1=/user/app, 2=/data, 3=/mnt/usb0
 static const char* ROOT_FILTERS[4] = { "ALL", "/user/app", "/data", "/mnt/usb0" };
 static int g_selected = 0;
 static int g_scroll = 0;
+static bool g_confirmClean = false;
+static int g_cleanScroll = 0;
 
 // ---------------------------------------------------------------------------
 // Compact 5x7 Pixel Font (ASCII 32..95)
@@ -369,13 +374,18 @@ static uint64_t scanDirRec(const char* dirPath, int depth) {
     while ((ent = readdir(d)) != nullptr && g_running) {
         if (ent->d_name[0] == '.' && (ent->d_name[1] == '\0' || (ent->d_name[1] == '.' && ent->d_name[2] == '\0')))
             continue;
+        // Skip symlinks (e.g. WinePS4 dosdevices/z: -> /) and virtual /dev block devices
+        if (ent->d_type == DT_LNK) continue;
+        if (strcasecmp(ent->d_name, "dosdevices") == 0 || strcasecmp(ent->d_name, "dev") == 0) continue;
+
         char full[512];
         snprintf(full, sizeof(full), "%s/%s", dirPath, ent->d_name);
+        if (strstr(full, "/dosdevices/") || strstr(full, "/dev/da") || strstr(full, ".crypt")) continue;
 
         bool isDir = (ent->d_type == DT_DIR);
         if (!isDir && ent->d_type != DT_REG) {
-            DIR* probe = opendir(full);
-            if (probe) { closedir(probe); isDir = true; }
+            // Skip unknown/special nodes safely without following symlinked directories
+            continue;
         }
 
         if (isDir) {
@@ -559,6 +569,12 @@ static void* webThreadFn(void*) {
             startBackgroundScan();
             const char* ok = "{\"ok\":true}";
             sendHttp(cfd, "200 OK", "application/json", ok, strlen(ok));
+        } else if (strncmp(req, "POST /api/clean_all", 19) == 0) {
+            int del = 0; uint64_t freed = 0;
+            executeCleanAllSafe(&del, &freed);
+            char resp[128];
+            int rl = snprintf(resp, sizeof(resp), "{\"ok\":true,\"deleted\":%d,\"freed\":%llu}", del, (unsigned long long)freed);
+            sendHttp(cfd, "200 OK", "application/json", resp, (size_t)rl);
         } else {
             static const char* html =
                 "<!DOCTYPE html><html lang='ar' dir='rtl'><head><meta charset='utf-8'>"
@@ -576,12 +592,12 @@ static void* webThreadFn(void*) {
                 "<div class='g' style='margin-top:10px'>"
                 "<div class='k'><div class='m'>مساحة الهارد الفارغة</div><div class='v' id='hf'>-</div></div>"
                 "<div class='k'><div class='m'>مساحة قابلة للاسترداد</div><div class='v' style='color:#f59e0b' id='rc'>-</div></div></div>"
-                "<button style='width:100%;margin-top:10px' onclick='rescan()'>إعادة الفحص الآن</button></div>"
+                "<div class='g' style='margin-top:10px'><button onclick='rescan()'>إعادة الفحص الآن</button><button style='background:#f59e0b;color:#041222' onclick='cleanAll()'>تنظيف المساحة القابلة للاسترداد</button></div></div>"
                 "<div class='c'><h2>توزيع المساحة حسب النوع</h2><div id='cs'></div></div>"
                 "<div class='c'><h2>أكبر الملفات والمجلدات</h2><div id='is'></div></div>"
                 "<script>"
                 "function fmt(b){let n=+b||0,u=['B','KB','MB','GB','TB'],i=0;while(n>=1024&&i<4){n/=1024;i++}return i?n.toFixed(2)+' '+u[i]:n+' B'}"
-                "async function rescan(){await fetch('/api/rescan',{method:'POST'});load()}"
+                "async function rescan(){await fetch('/api/rescan',{method:'POST'});load()}async function cleanAll(){const d=await(await fetch('/api/data')).json();const safe=d.items.filter(x=>x.safe&&!x.dir);if(!safe.length){alert('لا توجد ملفات آمنة للحذف.');return;}const list=safe.map(x=>'- '+fmt(x.size)+'  '+x.path).join('\n');if(!confirm('سيتم حذف '+safe.length+' ملف (الإجمالي: '+fmt(d.reclaim)+'):\n\n'+list+'\n\nهل تريد المتابعة؟'))return;const r=await(await fetch('/api/clean_all',{method:'POST'})).json();alert('تم حذف '+r.deleted+' ملف وتوفير '+fmt(r.freed));load()}"
                 "async function load(){try{const d=await(await fetch('/api/data')).json();"
                 "document.getElementById('st').textContent=d.scanning?('جاري الفحص: '+d.cur):('مكتمل: '+d.files+' ملف / '+d.dirs+' مجلد');"
                 "document.getElementById('hf').textContent=d.hdd_free+' / '+d.hdd_total+' GB';"
@@ -600,6 +616,49 @@ static void* webThreadFn(void*) {
 // ---------------------------------------------------------------------------
 // Filtered View Helper
 // ---------------------------------------------------------------------------
+static int collectSafeIndices(int* outIdx, int maxOut, uint64_t* outTotalBytes) {
+    int count = 0;
+    uint64_t sum = 0;
+    for (int i = 0; i < g_itemCount && count < maxOut; i++) {
+        if (g_items[i].safeDel && !g_items[i].isDir) {
+            outIdx[count++] = i;
+            sum += g_items[i].size;
+        }
+    }
+    if (outTotalBytes) *outTotalBytes = sum;
+    return count;
+}
+
+static void executeCleanAllSafe(int* outDeleted, uint64_t* outFreedBytes) {
+    int delCount = 0;
+    uint64_t freed = 0;
+    pthread_mutex_lock(&g_lock);
+    int w = 0;
+    for (int i = 0; i < g_itemCount; i++) {
+        DiskItem* it = &g_items[i];
+        if (it->safeDel && !it->isDir) {
+            if (unlink(it->path) == 0) {
+                delCount++;
+                freed += it->size;
+                g_catBytes[it->cat] = (g_catBytes[it->cat] >= it->size) ? (g_catBytes[it->cat] - it->size) : 0;
+                g_reclaimable = (g_reclaimable >= it->size) ? (g_reclaimable - it->size) : 0;
+                g_totalScanned = (g_totalScanned >= it->size) ? (g_totalScanned - it->size) : 0;
+                continue; // Drop from list
+            }
+        }
+        if (w != i) g_items[w] = g_items[i];
+        w++;
+    }
+    g_itemCount = w;
+    if (g_selected >= g_itemCount) g_selected = g_itemCount > 0 ? g_itemCount - 1 : 0;
+    refreshHddStats();
+    char fstr[32]; fmtBytes(freed, fstr, sizeof(fstr));
+    snprintf(g_statusMsg, sizeof(g_statusMsg), "CLEANED %d FILES (%s)", delCount, fstr);
+    pthread_mutex_unlock(&g_lock);
+    if (outDeleted) *outDeleted = delCount;
+    if (outFreedBytes) *outFreedBytes = freed;
+}
+
 static int getFilteredIndices(int* outIdx, int maxOut) {
     int count = 0;
     const char* rf = ROOT_FILTERS[g_rootFilter];
@@ -650,7 +709,7 @@ static void renderUi() {
     // Tabs / Filter line
     const char* modeNames[3] = { "LARGEST", "SAFE TO CLEAN", "CATEGORIES" };
     char barTxt[160];
-    snprintf(barTxt, sizeof(barTxt), "VIEW: %s   |   ROOT: %s   |   UNJAIL: %s   |   %s",
+    snprintf(barTxt, sizeof(barTxt), "VIEW: %s   -   ROOT: %s   -   UNJAIL: %s   -   %s",
         modeNames[g_viewMode], ROOT_FILTERS[g_rootFilter], g_unjailOk ? "OK" : "ERR", g_statusMsg);
     drawText(barTxt, 56, 246, 2, 180, 205, 240, 110);
 
@@ -705,10 +764,48 @@ static void renderUi() {
 
     pthread_mutex_unlock(&g_lock);
 
+    // Confirm Delete ALL Reclaimable Preview Modal (R2)
+    if (g_confirmClean) {
+        pthread_mutex_lock(&g_lock);
+        static int sIdx[MAX_ITEMS];
+        uint64_t sumB = 0;
+        int sCount = collectSafeIndices(sIdx, MAX_ITEMS, &sumB);
+        fillRect(140, 130, 1640, 820, 10, 18, 34, 250);
+        drawRect(140, 130, 1640, 820, 245, 158, 11);
+        drawRect(142, 132, 1636, 816, 245, 158, 11);
+        fillRect(140, 130, 1640, 84, 46, 28, 8);
+        drawText("CONFIRM CLEAN ALL RECLAIMABLE FILES", 180, 158, 3, 245, 158, 11);
+
+        char hdrInfo[128], sumStr[32];
+        fmtBytes(sumB, sumStr, sizeof(sumStr));
+        snprintf(hdrInfo, sizeof(hdrInfo), "WILL DELETE %d FILES  -  TOTAL TO FREE: %s", sCount, sumStr);
+        drawText(hdrInfo, 180, 236, 2, 255, 215, 120);
+
+        if (sCount == 0) {
+            drawText("NO SAFE-TO-DELETE FILES FOUND.", 660, 520, 3, 52, 211, 153);
+        } else {
+            const int mvis = 11;
+            if (g_cleanScroll > sCount - mvis) g_cleanScroll = (sCount > mvis) ? (sCount - mvis) : 0;
+            if (g_cleanScroll < 0) g_cleanScroll = 0;
+            for (int r = 0; r < mvis && (g_cleanScroll + r) < sCount; r++) {
+                const DiskItem* it = &g_items[sIdx[g_cleanScroll + r]];
+                int ry = 290 + r * 52;
+                if (r % 2 == 0) fillRect(175, ry - 4, 1570, 44, 16, 28, 50);
+                char sz[32]; fmtBytes(it->size, sz, sizeof(sz));
+                drawText(sz, 192, ry + 8, 2, 245, 158, 11);
+                drawText(CAT_NAME_EN[it->cat], 360, ry + 8, 2, 251, 113, 133, 10);
+                drawText(it->path, 520, ry + 8, 2, 230, 240, 255, 76);
+            }
+        }
+        fillRect(140, 872, 1640, 78, 18, 26, 44);
+        drawText("UP/DOWN: REVIEW LIST     X: CONFIRM DELETE ALL     O: CANCEL", 280, 902, 2, 255, 230, 140);
+        pthread_mutex_unlock(&g_lock);
+    }
+
     // Footer Controls
     fillRect(0, 998, SCREEN_W, 82, 10, 20, 36);
     fillRect(0, 998, SCREEN_W, 2, 30, 53, 92);
-    drawText("UP/DOWN: SCROLL   X: RESCAN   TRI: VIEW   L1/R1: ROOT   SQ: SAFE DELETE   OPTIONS: EXIT", 56, 1028, 2, 190, 215, 250, 120);
+    drawText("UP/DN: SCROLL  X: RESCAN  TRI: VIEW  L1/R1: ROOT  SQ: DEL 1  R2: CLEAN ALL  OPTIONS: EXIT", 44, 1028, 2, 190, 215, 250, 120);
 
     SDL_RenderPresent(g_ren);
 }
@@ -786,6 +883,32 @@ int main(int argc, char* argv[]) {
         uint32_t now = SDL_GetTicks();
 
         if (pressed & ORBIS_PAD_BUTTON_OPTIONS) break;
+
+        if (g_confirmClean) {
+            bool mUp = (btns & ORBIS_PAD_BUTTON_UP) || (pdata.leftStick.y < 60);
+            bool mDn = (btns & ORBIS_PAD_BUTTON_DOWN) || (pdata.leftStick.y > 195);
+            if ((pressed & ORBIS_PAD_BUTTON_UP) || (mUp && now - lastMoveTick > 95)) {
+                if (g_cleanScroll > 0) g_cleanScroll--;
+                lastMoveTick = now;
+            }
+            if ((pressed & ORBIS_PAD_BUTTON_DOWN) || (mDn && now - lastMoveTick > 95)) {
+                g_cleanScroll++;
+                lastMoveTick = now;
+            }
+            if ((pressed & ORBIS_PAD_BUTTON_CIRCLE) || (pressed & ORBIS_PAD_BUTTON_R2)) {
+                g_confirmClean = false;
+            } else if (pressed & ORBIS_PAD_BUTTON_CROSS) {
+                g_confirmClean = false;
+                int del = 0; uint64_t freed = 0;
+                executeCleanAllSafe(&del, &freed);
+            }
+            prevBtns = btns;
+            renderUi();
+            SDL_Delay(16);
+            continue;
+        }
+
+        if (pressed & ORBIS_PAD_BUTTON_R2) { g_confirmClean = true; g_cleanScroll = 0; }
         if (pressed & ORBIS_PAD_BUTTON_CROSS) startBackgroundScan();
         if (pressed & ORBIS_PAD_BUTTON_TRIANGLE) { g_viewMode = (g_viewMode + 1) % 3; g_selected = 0; g_scroll = 0; }
         if (pressed & ORBIS_PAD_BUTTON_L1) { g_rootFilter = (g_rootFilter + 3) % 4; g_selected = 0; g_scroll = 0; }
