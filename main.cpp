@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <ctype.h>
 #include <dirent.h>
 #include <fcntl.h>
@@ -510,6 +511,8 @@ static void sendHttp(int cfd, const char* status, const char* ctype, const char*
         sent += (size_t)w;
     }
 }
+
+static void executeCleanAllSafe(int* outDeleted, uint64_t* outFreedBytes);
 
 static void* webThreadFn(void*) {
     int sfd = socket(AF_INET, SOCK_STREAM, 0);
